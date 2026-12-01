@@ -5,6 +5,7 @@ const mongoose = require("mongoose");
 const cors = require("cors");
 const bcrypt = require("bcryptjs");
 const Admin = require("./models/adminModel");
+const { seedDatabase } = require("./seed");
 
 // middlewares
 app.use(express.json());
@@ -75,6 +76,15 @@ mongoose
       }
     } catch (error) {
       console.error("❌ Error during admin check:", error.message);
+    }
+
+    // Full database seed (all collections) on startup
+    if (process.env.AUTO_SEED_DATA === "true") {
+      try {
+        await seedDatabase();
+      } catch (error) {
+        console.error("❌ Error during database seed:", error.message);
+      }
     }
   })
   .catch((err) => {
@@ -154,6 +164,24 @@ app.post("/manual-seed", async (req, res) => {
   }
 });
 
+// Run the full seed (all collections) on demand
+app.post("/seed-data", async (req, res) => {
+  try {
+    const summary = await seedDatabase();
+    res.json({
+      success: true,
+      message: "Database seeded successfully",
+      summary,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: "Database seed failed",
+      error: error.message,
+    });
+  }
+});
+
 // routes
 const adminRoute = require("./routes/adminRoute");
 const documentRoute = require("./routes/documentRoute");
@@ -182,6 +210,7 @@ app.get("/", (req, res) => {
       debug: {
         adminStatus: "GET /debug/admin",
         manualSeed: "POST /manual-seed",
+        seedData: "POST /seed-data",
       },
       admin: {
         check: "GET /admin/exists",

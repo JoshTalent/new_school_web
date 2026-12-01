@@ -355,7 +355,7 @@ applicationSchema.pre('save', async function(next) {
 });
 
 // Indexes for better query performance
-applicationSchema.index({ applicationNumber: 1 });
+// NOTE: applicationNumber already gets an index from `unique: true` on the field.
 applicationSchema.index({ 'personalInfo.email': 1 });
 applicationSchema.index({ 'personalInfo.phone': 1 });
 applicationSchema.index({ status: 1 });

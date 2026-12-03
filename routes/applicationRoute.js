@@ -1,638 +1,360 @@
+// routes/applicationRoute.js — admissions applications.
+//
+// Public:
+//   POST   /application/applications                 submit an application (multipart form)
+// Admin only (Authorization: Bearer <token>):
+//   GET    /application/applications                 list, with filters and counts per status
+//   GET    /application/applications/statistics      totals per status and program
+//   GET    /application/applications/:id            full application
+//   PATCH  /application/applications/:id/status      change status (with optional note)
+//   PATCH  /application/applications/:id/notes       save internal review notes
+//   GET    /application/applications/:id/files/:field   download an uploaded document
+//   DELETE /application/applications/:id            delete application and its files
 const express = require("express");
-const Application = require("../models/applicationModel");
 const multer = require("multer");
 const path = require("path");
-const fs = require("fs");
+const Application = require("../models/applicationModel");
+const ApplicationFile = require("../models/applicationFileModel");
+const { requireAdmin, loginLimiter } = require("../middlewares/authentication");
+
 const router = express.Router();
 
-// Configure Multer for file uploads
-const storage = multer.diskStorage({
-  destination: function (req, file, cb) {
-    const uploadDir = 'uploads/applications/';
-    if (!fs.existsSync(uploadDir)) {
-      fs.mkdirSync(uploadDir, { recursive: true });
-    }
-    cb(null, uploadDir);
-  },
-  filename: function (req, file, cb) {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-    const ext = path.extname(file.originalname);
-    cb(null, file.fieldname + '-' + uniqueSuffix + ext);
-  }
-});
+/* ------------------------------------------------------------------ Uploads */
 
-const fileFilter = (req, file, cb) => {
-  const allowedTypes = /pdf|doc|docx|jpg|jpeg|png/;
-  const extname = allowedTypes.test(path.extname(file.originalname).toLowerCase());
-  const mimetype = allowedTypes.test(file.mimetype);
-  
-  if (mimetype && extname) {
-    return cb(null, true);
-  } else {
-    cb(new Error('Only PDF, DOC, DOCX, JPG, JPEG, PNG files are allowed'));
-  }
+const FILE_RULES = {
+  transcripts: { label: "Result slip", maxMb: 10, types: { "application/pdf": [".pdf"] } },
+  idProof: {
+    label: "ID or birth certificate",
+    maxMb: 5,
+    types: { "application/pdf": [".pdf"], "image/jpeg": [".jpg", ".jpeg"], "image/png": [".png"] },
+  },
 };
 
 const upload = multer({
-  storage: storage,
-  fileFilter: fileFilter,
-  limits: {
-    fileSize: 10 * 1024 * 1024 // 10MB limit
-  }
-});
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024, files: Object.keys(FILE_RULES).length },
+  fileFilter: (req, file, cb) => {
+    const rule = FILE_RULES[file.fieldname];
+    const ext = path.extname(file.originalname || "").toLowerCase();
+    if (!rule) return cb(new multer.MulterError("LIMIT_UNEXPECTED_FILE", file.fieldname));
+    if (!rule.types[file.mimetype]?.includes(ext)) {
+      return cb(Object.assign(new Error(`${rule.label}: this file type isn't accepted.`), { status: 400 }));
+    }
+    return cb(null, true);
+  },
+}).fields(Object.keys(FILE_RULES).map((name) => ({ name, maxCount: 1 })));
 
-// Middleware to handle file uploads
-const uploadFields = upload.fields([
-  { name: 'resume', maxCount: 1 },
-  { name: 'transcripts', maxCount: 1 },
-  { name: 'idProof', maxCount: 1 },
-  { name: 'passportPhoto', maxCount: 1 },
-  { name: 'recommendationLetters', maxCount: 3 }
-]);
+// Run multer and turn its errors into friendly 400 responses.
+const handleUpload = (req, res, next) =>
+  upload(req, res, (err) => {
+    if (!err) return next();
+    const message =
+      err.code === "LIMIT_FILE_SIZE"
+        ? "A file is too large. The result slip can be up to 10 MB and the ID up to 5 MB."
+        : err.code === "LIMIT_UNEXPECTED_FILE"
+          ? "Unexpected file in the form."
+          : err.message || "Couldn't read the uploaded files.";
+    return res.status(400).json({ success: false, message });
+  });
 
-// GET all applications (with filters and pagination)
-router.get("/applications", async (req, res) => {
+/* ------------------------------------------------------------------ Helpers */
+
+const STATUSES = ["submitted", "under-review", "shortlisted", "accepted", "waitlisted", "rejected", "cancelled"];
+const LEVELS = ["L3", "L4", "L5"];
+const applyLimiter = loginLimiter({ limit: 5, windowMs: 60 * 60 * 1000, keyBy: "ip", name: "applications" });
+
+const clean = (value, max = 120) => String(value ?? "").trim().slice(0, max);
+const parseJson = (value) => {
+  if (value && typeof value === "object") return value;
   try {
-    const {
-      status,
-      program,
-      level,
-      year,
-      page = 1,
-      limit = 20,
-      sortBy = 'createdAt',
-      sortOrder = 'desc',
-      search
-    } = req.query;
+    return JSON.parse(value || "{}");
+  } catch {
+    return {};
+  }
+};
+const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-    const query = {};
-    
-    // Apply filters
-    if (status && status !== 'all') query.status = status;
-    if (program && program !== 'all') query['courseSelection.program'] = program;
-    if (level && level !== 'all') query['courseSelection.level'] = level;
-    if (year && year !== 'all') query['courseSelection.intakeYear'] = parseInt(year);
-    
-    // Search functionality
-    if (search) {
-      query.$or = [
-        { 'personalInfo.firstName': { $regex: search, $options: 'i' } },
-        { 'personalInfo.lastName': { $regex: search, $options: 'i' } },
-        { 'personalInfo.email': { $regex: search, $options: 'i' } },
-        { 'personalInfo.phone': { $regex: search, $options: 'i' } },
-        { applicationNumber: { $regex: search, $options: 'i' } }
-      ];
+const serverError = (res, label, error) => {
+  console.error(`${label}:`, error.message);
+  return res.status(500).json({ success: false, message: `${label} failed. Please try again.` });
+};
+
+// Next number like APP-2026-00042 for the current year.
+const nextApplicationNumber = async () => {
+  const year = new Date().getFullYear();
+  const prefix = `APP-${year}-`;
+  const last = await Application.findOne({ applicationNumber: { $regex: `^${prefix}` } })
+    .sort({ applicationNumber: -1 })
+    .select("applicationNumber")
+    .lean();
+  const lastSeq = last ? parseInt(last.applicationNumber.slice(prefix.length), 10) || 0 : 0;
+  return `${prefix}${String(lastSeq + 1).padStart(5, "0")}`;
+};
+
+/* ------------------------------------------------------------------ Public: submit */
+
+router.post("/applications", handleUpload, async (req, res) => {
+  try {
+    const waitMinutes = applyLimiter.blocked(req);
+    if (waitMinutes) {
+      return res.status(429).json({ success: false, message: `Too many applications from this connection. Please try again in ${waitMinutes} minutes.` });
     }
 
-    // Sort options
-    const sortOptions = {};
-    sortOptions[sortBy] = sortOrder === 'asc' ? 1 : -1;
+    const personal = parseJson(req.body.personalInfo);
+    const location = parseJson(req.body.locationInfo);
+    const course = parseJson(req.body.courseSelection);
 
-    // Pagination
-    const skip = (parseInt(page) - 1) * parseInt(limit);
-    
-    const [applications, totalCount] = await Promise.all([
-      Application.find(query)
-        .sort(sortOptions)
-        .skip(skip)
-        .limit(parseInt(limit))
-        .populate('user', 'name email')
-        .lean(),
-      Application.countDocuments(query)
-    ]);
-
-    // Add virtual properties
-    const applicationsWithVirtuals = applications.map(app => ({
-      ...app,
-      fullName: `${app.personalInfo.firstName} ${app.personalInfo.lastName}`,
-      isSubmitted: app.status !== 'draft'
-    }));
-
-    res.status(200).json({
-      success: true,
-      message: "Applications retrieved successfully",
-      count: applications.length,
-      totalCount,
-      currentPage: parseInt(page),
-      totalPages: Math.ceil(totalCount / limit),
-      data: applicationsWithVirtuals
-    });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ 
-      success: false,
-      error: error.message 
-    });
-  }
-});
-
-// GET application by ID
-router.get("/applications/:id", async (req, res) => {
-  try {
-    const application = await Application.findById(req.params.id)
-      .populate('user', 'name email')
-      .populate('reviewedBy', 'name email')
-      .populate('statusHistory.changedBy', 'name email');
-
-    if (!application) {
-      return res.status(404).json({ 
-        success: false,
-        message: "Application not found" 
-      });
-    }
-
-    // Add virtual properties
-    const applicationWithVirtuals = {
-      ...application.toObject(),
-      fullName: application.fullName,
-      isSubmitted: application.isSubmitted,
-      isUnderReview: application.isUnderReview,
-      isAccepted: application.isAccepted,
-      isRejected: application.isRejected
+    const personalInfo = {
+      firstName: clean(personal.firstName, 60),
+      lastName: clean(personal.lastName, 60),
+      email: clean(personal.email, 120).toLowerCase(),
+      phone: clean(personal.phone, 20),
+    };
+    const locationInfo = {
+      province: clean(location.province, 60),
+      district: clean(location.district, 60),
+      sector: clean(location.sector, 60),
+      cell: clean(location.cell, 60),
+      village: clean(location.village, 60),
+    };
+    const thisYear = new Date().getFullYear();
+    const courseSelection = {
+      program: clean(course.program, 100),
+      level: clean(course.level, 5),
+      intakeYear: Number(course.intakeYear) || thisYear,
     };
 
-    res.status(200).json({
-      success: true,
-      message: "Application retrieved successfully",
-      data: applicationWithVirtuals
-    });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ 
-      success: false,
-      error: error.message 
-    });
-  }
-});
-
-// GET application by application number
-router.get("/applications/number/:number", async (req, res) => {
-  try {
-    const application = await Application.findOne({ 
-      applicationNumber: req.params.number 
-    }).populate('user', 'name email');
-
-    if (!application) {
-      return res.status(404).json({ 
-        success: false,
-        message: "Application not found" 
-      });
-    }
-
-    res.status(200).json({
-      success: true,
-      message: "Application retrieved successfully",
-      data: application
-    });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ 
-      success: false,
-      error: error.message 
-    });
-  }
-});
-
-// POST create new application (with file uploads)
-router.post("/applications", uploadFields, async (req, res) => {
-  try {
-    const {
-      personalInfo,
-      locationInfo,
-      courseSelection,
-      termsAgreed,
-      education,
-      workExperience,
-      additionalInfo
-    } = req.body;
-
-    // Parse JSON fields
-    const parsedPersonalInfo = JSON.parse(personalInfo || '{}');
-    const parsedLocationInfo = JSON.parse(locationInfo || '{}');
-    const parsedCourseSelection = JSON.parse(courseSelection || '{}');
-    const parsedEducation = education ? JSON.parse(education) : [];
-    const parsedWorkExperience = workExperience ? JSON.parse(workExperience) : [];
-    const parsedAdditionalInfo = additionalInfo ? JSON.parse(additionalInfo) : {};
-
-    // Validate required fields
-    const requiredFields = [
-      parsedPersonalInfo.firstName,
-      parsedPersonalInfo.lastName,
-      parsedPersonalInfo.email,
-      parsedPersonalInfo.phone,
-      parsedLocationInfo.province,
-      parsedLocationInfo.district,
-      parsedLocationInfo.sector,
-      parsedLocationInfo.cell,
-      parsedLocationInfo.village,
-      parsedCourseSelection.program,
-      parsedCourseSelection.level,
-      parsedCourseSelection.intakeYear,
-      termsAgreed
+    const missing = [
+      ...Object.entries(personalInfo).filter(([, v]) => !v).map(([k]) => k),
+      ...Object.entries(locationInfo).filter(([, v]) => !v).map(([k]) => k),
+      ...(!courseSelection.program ? ["program"] : []),
     ];
+    if (missing.length) {
+      return res.status(400).json({ success: false, message: "Please fill in all required fields.", missing });
+    }
+    if (!/^\S+@\S+\.\S+$/.test(personalInfo.email)) {
+      return res.status(400).json({ success: false, message: "Please enter a valid email address.", field: "email" });
+    }
+    if (!/^\+?[0-9\s-]{9,15}$/.test(personalInfo.phone)) {
+      return res.status(400).json({ success: false, message: "Please enter a valid phone number.", field: "phone" });
+    }
+    if (!LEVELS.includes(courseSelection.level)) {
+      return res.status(400).json({ success: false, message: "Please choose a level (L3, L4 or L5).", field: "level" });
+    }
+    if (courseSelection.intakeYear < thisYear || courseSelection.intakeYear > thisYear + 1) {
+      return res.status(400).json({ success: false, message: "Please choose a valid intake year.", field: "intakeYear" });
+    }
+    if (String(req.body.termsAgreed) !== "true") {
+      return res.status(400).json({ success: false, message: "Please confirm your details are correct.", field: "termsAgreed" });
+    }
 
-    if (requiredFields.some(field => !field)) {
-      return res.status(400).json({ 
+    for (const [field, files] of Object.entries(req.files || {})) {
+      const rule = FILE_RULES[field];
+      if (files[0].size > rule.maxMb * 1024 * 1024) {
+        return res.status(400).json({ success: false, message: `${rule.label} is larger than ${rule.maxMb} MB.`, field });
+      }
+    }
+
+    applyLimiter.fail(req); // counts every accepted-looking submission towards the hourly limit
+
+    const duplicate = await Application.findOne({
+      "personalInfo.email": personalInfo.email,
+      "courseSelection.program": courseSelection.program,
+      "courseSelection.intakeYear": courseSelection.intakeYear,
+      status: { $ne: "cancelled" },
+    })
+      .select("applicationNumber")
+      .lean();
+    if (duplicate) {
+      return res.status(409).json({
         success: false,
-        message: "All required fields must be filled" 
+        message: `You've already applied for ${courseSelection.program} for ${courseSelection.intakeYear} (application ${duplicate.applicationNumber}). Contact the school if you need to change it.`,
+        applicationNumber: duplicate.applicationNumber,
       });
     }
 
-    // Check if user already has an application for this program
-    const existingApplication = await Application.findOne({
-      'personalInfo.email': parsedPersonalInfo.email,
-      'courseSelection.program': parsedCourseSelection.program,
-      'courseSelection.intakeYear': parsedCourseSelection.intakeYear
-    });
-
-    if (existingApplication) {
-      return res.status(400).json({ 
-        success: false,
-        message: "You have already applied for this program" 
-      });
+    // Save the application, retrying if two people get the same number at the same moment.
+    let application;
+    for (let attempt = 0; attempt < 5 && !application; attempt++) {
+      try {
+        application = await Application.create({
+          personalInfo,
+          locationInfo,
+          courseSelection,
+          termsAgreed: true,
+          status: "submitted",
+          submittedAt: new Date(),
+          applicationNumber: await nextApplicationNumber(),
+          ipAddress: req.ip,
+          userAgent: clean(req.headers["user-agent"], 300),
+        });
+      } catch (error) {
+        if (error.code !== 11000) throw error;
+      }
     }
+    if (!application) throw new Error("Couldn't assign an application number");
 
-    // Prepare documents object
+    // Store uploaded documents.
     const documents = {};
-    
-    // Handle uploaded files
-    if (req.files) {
-      if (req.files['resume']) {
-        const resumeFile = req.files['resume'][0];
-        documents.resume = {
-          filename: resumeFile.originalname,
-          path: resumeFile.path,
-          url: `/uploads/applications/${resumeFile.filename}`,
-          size: resumeFile.size,
-          mimetype: resumeFile.mimetype
-        };
-      }
-      
-      if (req.files['transcripts']) {
-        const transcriptsFile = req.files['transcripts'][0];
-        documents.transcripts = {
-          filename: transcriptsFile.originalname,
-          path: transcriptsFile.path,
-          url: `/uploads/applications/${transcriptsFile.filename}`,
-          size: transcriptsFile.size,
-          mimetype: transcriptsFile.mimetype
-        };
-      }
-      
-      if (req.files['idProof']) {
-        const idProofFile = req.files['idProof'][0];
-        documents.idProof = {
-          filename: idProofFile.originalname,
-          path: idProofFile.path,
-          url: `/uploads/applications/${idProofFile.filename}`,
-          size: idProofFile.size,
-          mimetype: idProofFile.mimetype
-        };
-      }
-      
-      if (req.files['passportPhoto']) {
-        const passportPhotoFile = req.files['passportPhoto'][0];
-        documents.passportPhoto = {
-          filename: passportPhotoFile.originalname,
-          path: passportPhotoFile.path,
-          url: `/uploads/applications/${passportPhotoFile.filename}`,
-          size: passportPhotoFile.size,
-          mimetype: passportPhotoFile.mimetype
-        };
-      }
-      
-      if (req.files['recommendationLetters']) {
-        documents.recommendationLetters = req.files['recommendationLetters'].map(file => ({
-          filename: file.originalname,
-          path: file.path,
-          url: `/uploads/applications/${file.filename}`,
-          size: file.size,
-          mimetype: file.mimetype
-        }));
-      }
+    for (const [field, files] of Object.entries(req.files || {})) {
+      const file = files[0];
+      const stored = await ApplicationFile.create({
+        application: application._id,
+        field,
+        filename: clean(file.originalname, 200),
+        mimetype: file.mimetype,
+        size: file.size,
+        data: file.buffer,
+      });
+      documents[field] = { filename: stored.filename, size: stored.size, mimetype: stored.mimetype, fileId: stored._id, uploadedAt: new Date() };
+    }
+    if (Object.keys(documents).length) {
+      await Application.updateOne({ _id: application._id }, { $set: { documents } });
     }
 
-    // Create new application
-    const newApplication = new Application({
-      personalInfo: parsedPersonalInfo,
-      locationInfo: parsedLocationInfo,
-      courseSelection: parsedCourseSelection,
-      documents,
-      education: parsedEducation,
-      workExperience: parsedWorkExperience,
-      additionalInfo: parsedAdditionalInfo,
-      termsAgreed: termsAgreed === 'true',
-      status: 'draft',
-      ipAddress: req.ip,
-      userAgent: req.headers['user-agent']
-    });
-
-    const savedApplication = await newApplication.save();
-
-    res.status(201).json({
+    return res.status(201).json({
       success: true,
-      message: "Application created successfully",
-      data: savedApplication
+      message: "Application received.",
+      applicationNumber: application.applicationNumber,
+      submittedAt: application.submittedAt,
     });
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ 
-      success: false,
-      error: error.message 
-    });
+    return serverError(res, "Submitting the application", error);
   }
 });
 
-// PUT update application
-router.put("/applications/:id", uploadFields, async (req, res) => {
+/* ------------------------------------------------------------------ Admin */
+
+const LIST_FIELDS = "applicationNumber personalInfo courseSelection locationInfo.district locationInfo.province status submittedAt createdAt documents.transcripts.filename documents.idProof.filename";
+
+router.get("/applications", requireAdmin, async (req, res) => {
   try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
+    const filter = { status: { $ne: "draft" } };
+    if (req.query.status && req.query.status !== "all") filter.status = req.query.status;
+    if (req.query.program && req.query.program !== "all") filter["courseSelection.program"] = req.query.program;
+    if (req.query.level && req.query.level !== "all") filter["courseSelection.level"] = req.query.level;
+    if (req.query.intakeYear) filter["courseSelection.intakeYear"] = Number(req.query.intakeYear);
+    const search = clean(req.query.search, 80);
+    if (search) {
+      const rx = new RegExp(escapeRegex(search), "i");
+      filter.$or = [
+        { "personalInfo.firstName": rx },
+        { "personalInfo.lastName": rx },
+        { "personalInfo.email": rx },
+        { "personalInfo.phone": rx },
+        { applicationNumber: rx },
+      ];
+    }
+    const sort = req.query.sort === "oldest" ? { submittedAt: 1, createdAt: 1 } : { submittedAt: -1, createdAt: -1 };
+
+    const [items, total, byStatus] = await Promise.all([
+      Application.find(filter).select(LIST_FIELDS).sort(sort).skip((page - 1) * limit).limit(limit).lean(),
+      Application.countDocuments(filter),
+      Application.aggregate([{ $match: { status: { $ne: "draft" } } }, { $group: { _id: "$status", count: { $sum: 1 } } }]),
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      data: items,
+      statusCounts: Object.fromEntries(byStatus.map((s) => [s._id, s.count])),
+      pagination: { total, page, limit, pages: Math.max(1, Math.ceil(total / limit)) },
+    });
+  } catch (error) {
+    return serverError(res, "Loading applications", error);
+  }
+});
+
+router.get("/applications/statistics", requireAdmin, async (req, res) => {
+  try {
+    const notDraft = { status: { $ne: "draft" } };
+    const [byStatus, byProgram, total] = await Promise.all([
+      Application.aggregate([{ $match: notDraft }, { $group: { _id: "$status", count: { $sum: 1 } } }]),
+      Application.aggregate([{ $match: notDraft }, { $group: { _id: "$courseSelection.program", count: { $sum: 1 } } }, { $sort: { count: -1 } }]),
+      Application.countDocuments(notDraft),
+    ]);
+    return res.status(200).json({ success: true, data: { total, byStatus, byProgram } });
+  } catch (error) {
+    return serverError(res, "Loading statistics", error);
+  }
+});
+
+router.get("/applications/:id", requireAdmin, async (req, res) => {
+  try {
+    const application = await Application.findById(req.params.id).select("-ipAddress -userAgent").lean();
+    if (!application) return res.status(404).json({ success: false, message: "Application not found." });
+    return res.status(200).json({ success: true, data: application });
+  } catch (error) {
+    if (error.name === "CastError") return res.status(404).json({ success: false, message: "Application not found." });
+    return serverError(res, "Loading the application", error);
+  }
+});
+
+router.patch("/applications/:id/status", requireAdmin, async (req, res) => {
+  try {
+    const { status } = req.body;
+    if (!STATUSES.includes(status)) return res.status(400).json({ success: false, message: "Unknown status." });
     const application = await Application.findById(req.params.id);
-    
-    if (!application) {
-      return res.status(404).json({ 
-        success: false,
-        message: "Application not found" 
-      });
+    if (!application) return res.status(404).json({ success: false, message: "Application not found." });
+    application.status = status;
+    application.reviewedBy = req.admin._id;
+    application.reviewedAt = new Date();
+    await application.save(); // the model's pre-save hook adds a history entry
+    const last = application.statusHistory[application.statusHistory.length - 1];
+    if (last) {
+      last.changedBy = req.admin._id;
+      last.notes = clean(req.body.note, 500) || undefined;
+      await application.save();
     }
-
-    // Parse request data
-    const {
-      personalInfo,
-      locationInfo,
-      courseSelection,
-      termsAgreed,
-      status,
-      reviewNotes,
-      reviewerComments
-    } = req.body;
-
-    // Update fields if provided
-    if (personalInfo) {
-      const parsedPersonalInfo = JSON.parse(personalInfo);
-      application.personalInfo = { ...application.personalInfo, ...parsedPersonalInfo };
-    }
-    
-    if (locationInfo) {
-      const parsedLocationInfo = JSON.parse(locationInfo);
-      application.locationInfo = { ...application.locationInfo, ...parsedLocationInfo };
-    }
-    
-    if (courseSelection) {
-      const parsedCourseSelection = JSON.parse(courseSelection);
-      application.courseSelection = { ...application.courseSelection, ...parsedCourseSelection };
-    }
-    
-    if (termsAgreed !== undefined) {
-      application.termsAgreed = termsAgreed === 'true';
-    }
-    
-    // Handle status change (admin only)
-    if (status && req.user?.role === 'admin') {
-      application.status = status;
-      if (status === 'under-review') {
-        application.reviewedBy = req.user.id;
-        application.reviewedAt = new Date();
-      }
-    }
-    
-    if (reviewNotes && req.user?.role === 'admin') {
-      application.reviewNotes = reviewNotes;
-    }
-    
-    if (reviewerComments && req.user?.role === 'admin') {
-      application.reviewerComments = reviewerComments;
-    }
-
-    // Handle file uploads
-    if (req.files) {
-      if (req.files['resume']) {
-        const resumeFile = req.files['resume'][0];
-        application.documents.resume = {
-          filename: resumeFile.originalname,
-          path: resumeFile.path,
-          url: `/uploads/applications/${resumeFile.filename}`,
-          size: resumeFile.size,
-          mimetype: resumeFile.mimetype,
-          uploadedAt: new Date()
-        };
-      }
-      
-      if (req.files['transcripts']) {
-        const transcriptsFile = req.files['transcripts'][0];
-        application.documents.transcripts = {
-          filename: transcriptsFile.originalname,
-          path: transcriptsFile.path,
-          url: `/uploads/applications/${transcriptsFile.filename}`,
-          size: transcriptsFile.size,
-          mimetype: transcriptsFile.mimetype,
-          uploadedAt: new Date()
-        };
-      }
-      
-      // Add other file updates as needed
-    }
-
-    const updatedApplication = await application.save();
-
-    res.status(200).json({
-      success: true,
-      message: "Application updated successfully",
-      data: updatedApplication
-    });
+    return res.status(200).json({ success: true, message: `Status changed to ${status}.`, data: { status: application.status, statusHistory: application.statusHistory } });
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ 
-      success: false,
-      error: error.message 
-    });
+    if (error.name === "CastError") return res.status(404).json({ success: false, message: "Application not found." });
+    return serverError(res, "Updating the status", error);
   }
 });
 
-// PUT submit application
-router.put("/applications/:id/submit", async (req, res) => {
+router.patch("/applications/:id/notes", requireAdmin, async (req, res) => {
   try {
-    const application = await Application.findById(req.params.id);
-    
-    if (!application) {
-      return res.status(404).json({ 
-        success: false,
-        message: "Application not found" 
-      });
-    }
-
-    // Validate that all required fields are filled
-    if (!application.termsAgreed) {
-      return res.status(400).json({ 
-        success: false,
-        message: "You must agree to the terms and conditions" 
-      });
-    }
-
-    // Check if required documents are uploaded
-    const requiredDocs = ['resume', 'transcripts', 'idProof'];
-    const missingDocs = requiredDocs.filter(doc => !application.documents[doc]?.url);
-    
-    if (missingDocs.length > 0) {
-      return res.status(400).json({ 
-        success: false,
-        message: `Missing required documents: ${missingDocs.join(', ')}` 
-      });
-    }
-
-    // Update status to submitted
-    application.status = 'submitted';
-    application.submittedAt = new Date();
-
-    const submittedApplication = await application.save();
-
-    res.status(200).json({
-      success: true,
-      message: "Application submitted successfully",
-      data: submittedApplication
-    });
+    const application = await Application.findByIdAndUpdate(
+      req.params.id,
+      { reviewNotes: clean(req.body.reviewNotes, 2000), reviewedBy: req.admin._id, reviewedAt: new Date() },
+      { new: true },
+    ).select("reviewNotes reviewedAt");
+    if (!application) return res.status(404).json({ success: false, message: "Application not found." });
+    return res.status(200).json({ success: true, message: "Notes saved.", data: application });
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ 
-      success: false,
-      error: error.message 
-    });
+    if (error.name === "CastError") return res.status(404).json({ success: false, message: "Application not found." });
+    return serverError(res, "Saving notes", error);
   }
 });
 
-// DELETE application
-router.delete("/applications/:id", async (req, res) => {
+router.get("/applications/:id/files/:field", requireAdmin, async (req, res) => {
   try {
-    const application = await Application.findById(req.params.id);
-    
-    if (!application) {
-      return res.status(404).json({ 
-        success: false,
-        message: "Application not found" 
-      });
-    }
-
-    // Delete associated files
-    const fileFields = ['resume', 'transcripts', 'idProof', 'passportPhoto'];
-    fileFields.forEach(field => {
-      if (application.documents[field]?.path) {
-        try {
-          fs.unlinkSync(application.documents[field].path);
-        } catch (err) {
-          console.error(`Error deleting file ${field}:`, err);
-        }
-      }
-    });
-
-    // Delete recommendation letters
-    if (application.documents.recommendationLetters) {
-      application.documents.recommendationLetters.forEach(letter => {
-        if (letter.path) {
-          try {
-            fs.unlinkSync(letter.path);
-          } catch (err) {
-            console.error('Error deleting recommendation letter:', err);
-          }
-        }
-      });
-    }
-
-    await application.deleteOne();
-
-    res.status(200).json({
-      success: true,
-      message: "Application deleted successfully"
-    });
+    if (!FILE_RULES[req.params.field]) return res.status(404).json({ success: false, message: "File not found." });
+    const file = await ApplicationFile.findOne({ application: req.params.id, field: req.params.field }).select("+data");
+    if (!file) return res.status(404).json({ success: false, message: "File not found." });
+    res.setHeader("Content-Type", file.mimetype);
+    res.setHeader("Content-Length", file.data.length);
+    res.setHeader("Content-Disposition", `inline; filename="${encodeURIComponent(file.filename)}"`);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "private, no-store");
+    return res.end(file.data);
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ 
-      success: false,
-      error: error.message 
-    });
+    if (error.name === "CastError") return res.status(404).json({ success: false, message: "File not found." });
+    return serverError(res, "Downloading the file", error);
   }
 });
 
-// GET application statistics
-router.get("/applications/statistics", async (req, res) => {
+router.delete("/applications/:id", requireAdmin, async (req, res) => {
   try {
-    const statistics = await Application.getStatistics();
-    
-    res.status(200).json({
-      success: true,
-      message: "Statistics retrieved successfully",
-      data: statistics
-    });
+    const removed = await Application.findByIdAndDelete(req.params.id);
+    if (!removed) return res.status(404).json({ success: false, message: "Application not found." });
+    await ApplicationFile.deleteMany({ application: removed._id });
+    return res.status(200).json({ success: true, message: `Application ${removed.applicationNumber || ""} deleted.`.trim() });
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ 
-      success: false,
-      error: error.message 
-    });
-  }
-});
-
-// GET applications by user email
-router.get("/applications/user/:email", async (req, res) => {
-  try {
-    const applications = await Application.findByEmail(req.params.email)
-      .sort({ createdAt: -1 })
-      .populate('user', 'name email');
-
-    res.status(200).json({
-      success: true,
-      message: "Applications retrieved successfully",
-      count: applications.length,
-      data: applications
-    });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ 
-      success: false,
-      error: error.message 
-    });
-  }
-});
-
-// GET applications by status
-router.get("/applications/status/:status", async (req, res) => {
-  try {
-    const applications = await Application.findByStatus(req.params.status)
-      .sort({ createdAt: -1 })
-      .populate('user', 'name email');
-
-    res.status(200).json({
-      success: true,
-      message: "Applications retrieved successfully",
-      count: applications.length,
-      data: applications
-    });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ 
-      success: false,
-      error: error.message 
-    });
-  }
-});
-
-// GET applications by program
-router.get("/applications/program/:program", async (req, res) => {
-  try {
-    const applications = await Application.findByProgram(req.params.program)
-      .sort({ createdAt: -1 })
-      .populate('user', 'name email');
-
-    res.status(200).json({
-      success: true,
-      message: "Applications retrieved successfully",
-      count: applications.length,
-      data: applications
-    });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ 
-      success: false,
-      error: error.message 
-    });
+    if (error.name === "CastError") return res.status(404).json({ success: false, message: "Application not found." });
+    return serverError(res, "Deleting the application", error);
   }
 });
 

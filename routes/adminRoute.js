@@ -3,6 +3,7 @@ const express = require("express");
 const router = express.Router();
 const bcrypt = require("bcryptjs");
 const Admin = require("../models/adminModel");
+const { signToken } = require("../middlewares/authentication");
 const dotenv = require("dotenv");
 
 dotenv.config();
@@ -129,10 +130,11 @@ router.post("/login", async (req, res) => {
       });
     }
 
-    // Successful login
+    // Successful login (token is used by the admin-only application routes)
     return res.status(200).json({
       success: true,
       message: "Login successful",
+      token: signToken(admin),
       admin: {
         id: admin._id,
         email: admin.email,

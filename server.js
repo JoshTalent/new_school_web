@@ -8,6 +8,8 @@ const Admin = require("./models/adminModel");
 const { seedDatabase } = require("./seed");
 
 // middlewares
+// Behind Render's proxy: use the real visitor IP (used by rate limits).
+app.set("trust proxy", 1);
 app.use(express.json());
 app.use(
   cors({

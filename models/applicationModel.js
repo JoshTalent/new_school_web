@@ -88,7 +88,8 @@ const applicationSchema = new mongoose.Schema({
     level: {
       type: String,
       required: true,
-      enum: ['primary', 'secondary', 'diploma', 'bachelor', 'masters', 'phd', 'certificate', 'other']
+      // L3–L5 are the TVET levels used by the admissions form.
+      enum: ['L3', 'L4', 'L5', 'primary', 'secondary', 'diploma', 'bachelor', 'masters', 'phd', 'certificate', 'other']
     },
     specialization: {
       type: String,
@@ -98,7 +99,7 @@ const applicationSchema = new mongoose.Schema({
       type: Number,
       required: true,
       min: 2020,
-      max: 2030
+      max: 2100
     },
     intakeSemester: {
       type: String,
@@ -120,6 +121,7 @@ const applicationSchema = new mongoose.Schema({
       url: String,
       size: Number,
       mimetype: String,
+      fileId: mongoose.Schema.Types.ObjectId, // stored in ApplicationFile
       uploadedAt: {
         type: Date,
         default: Date.now
@@ -131,6 +133,7 @@ const applicationSchema = new mongoose.Schema({
       url: String,
       size: Number,
       mimetype: String,
+      fileId: mongoose.Schema.Types.ObjectId, // stored in ApplicationFile
       uploadedAt: {
         type: Date,
         default: Date.now
@@ -142,6 +145,7 @@ const applicationSchema = new mongoose.Schema({
       url: String,
       size: Number,
       mimetype: String,
+      fileId: mongoose.Schema.Types.ObjectId, // stored in ApplicationFile
       uploadedAt: {
         type: Date,
         default: Date.now
@@ -153,6 +157,7 @@ const applicationSchema = new mongoose.Schema({
       url: String,
       size: Number,
       mimetype: String,
+      fileId: mongoose.Schema.Types.ObjectId, // stored in ApplicationFile
       uploadedAt: {
         type: Date,
         default: Date.now
@@ -164,6 +169,7 @@ const applicationSchema = new mongoose.Schema({
       url: String,
       size: Number,
       mimetype: String,
+      fileId: mongoose.Schema.Types.ObjectId, // stored in ApplicationFile
       uploadedAt: {
         type: Date,
         default: Date.now
